@@ -1,5 +1,8 @@
 import base64
 import os
+import secrets
+import sqlite3
+from contextlib import contextmanager
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
@@ -12,11 +15,39 @@ load_dotenv()
 app = FastAPI()
 client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
 MODEL = os.environ["GEMINI_MODEL"]
+DB_PATH = os.getenv("DB_PATH", "oki.db")
+
+
+@contextmanager
+def open_db():
+    db = sqlite3.connect(DB_PATH)
+    db.row_factory = sqlite3.Row
+    try:
+        with db:
+            yield db
+    finally:
+        db.close()
+
+
+with open_db() as db:
+    db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS games (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL DEFAULT '',
+            score INTEGER NOT NULL,
+            seconds INTEGER NOT NULL,
+            parent_id TEXT REFERENCES games(id),
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
 
 
 class CheckRequest(BaseModel):
     task: str = Field(max_length=200)
     image: str = Field(max_length=2_000_000)
+    used: list[str] = Field(default=[], max_length=10)
 
 
 class CheckResult(BaseModel):
@@ -25,11 +56,24 @@ class CheckResult(BaseModel):
     feedback: str
 
 
+class GameIn(BaseModel):
+    score: int = Field(ge=0, le=5)
+    seconds: int = Field(ge=0)
+    parent_id: str | None = None
+
+
+class NameIn(BaseModel):
+    name: str = Field(min_length=1, max_length=30)
+
+
 PROMPT = """You check answers in a language learning game.
 The player heard this task: "{task}"
 Look at the main object in the photo and decide if it fits the task.
 Accept any reasonable answer. If the photo is too dark or no object
 is clear, set correct to false and ask for a clearer photo.
+Objects already used in this game: {used}.
+If the main object is the same kind of thing as a used one, set correct
+to false and ask the player to find something different.
 
 object: the object's name in English, 1-3 words.
 feedback: one short, friendly sentence in simple English (A2 level)
@@ -43,12 +87,13 @@ def check(data: CheckRequest):
     except ValueError:
         raise HTTPException(status_code=400, detail="Bad image")
 
+    used = ", ".join(data.used) or "none"
     try:
         response = client.models.generate_content(
             model=MODEL,
             contents=[
                 types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"),
-                PROMPT.format(task=data.task),
+                PROMPT.format(task=data.task, used=used),
             ],
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",
@@ -59,3 +104,36 @@ def check(data: CheckRequest):
     except Exception as error:
         print("Gemini error:", error)
         raise HTTPException(status_code=502, detail="AI check failed")
+
+
+@app.post("/api/games")
+def create_game(data: GameIn):
+    game_id = secrets.token_urlsafe(6)
+    with open_db() as db:
+        db.execute(
+            "INSERT INTO games (id, score, seconds, parent_id) VALUES (?, ?, ?, ?)",
+            (game_id, data.score, data.seconds, data.parent_id),
+        )
+    return {"id": game_id}
+
+
+@app.patch("/api/games/{game_id}")
+def set_name(game_id: str, data: NameIn):
+    with open_db() as db:
+        cursor = db.execute(
+            "UPDATE games SET name = ? WHERE id = ?", (data.name, game_id)
+        )
+    if cursor.rowcount == 0:
+        raise HTTPException(status_code=404, detail="Game not found")
+    return {"ok": True}
+
+
+@app.get("/api/games/{game_id}")
+def get_game(game_id: str):
+    with open_db() as db:
+        row = db.execute(
+            "SELECT name, score, seconds FROM games WHERE id = ?", (game_id,)
+        ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Game not found")
+    return dict(row)
