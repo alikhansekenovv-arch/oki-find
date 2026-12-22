@@ -1,18 +1,13 @@
 services:
-  backend:
-    build: ./backend
+  app:
+    build: .
     env_file: ./backend/.env
+    environment:
+      DATABASE_URL: sqlite:////data/oki.db
+    ports:
+      - "8080:8000"
     volumes:
       - data:/data
-    restart: unless-stopped
-
-  web:
-    build: ./frontend
-    ports:
-      - "8080:80"
-    depends_on:
-      - backend
-    restart: unless-stopped
 
 volumes:
   data:
